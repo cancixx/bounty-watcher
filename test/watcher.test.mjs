@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   rewardUsd, parseUsd, rewardFromComments, fromSearchItem, filterBounties, dropFarms,
   seenIdsFrom, competition, verdict, issueTitle, issueBody,
 } from "../src/core.mjs";
-import { run, fetchBounties, config } from "../src/run.mjs";
+import { run, fetchBounties, config, githubClient } from "../src/run.mjs";
 
 const NOW = Date.parse("2026-10-14T00:00:00Z");
 const bounty = (id, over = {}) => ({
@@ -166,6 +168,36 @@ test("closed and too-small bounties are not announced; unreadable ones are, for 
   assert.match(gh.created[0].title, /^⚪ \$\? · /);
 });
 
+test("claimed and assigned bounties are skipped, never announced", async () => {
+  const gh = fakeGh({
+    ours: [{ body: "<!-- algora:seed -->" }],
+    search: { typescript: [searchItem(20), searchItem(21)] },
+    targets: {
+      20: { issue: { state: "open", assignees: [{ login: "dev1" }] }, comments: [{ user: { login: "algora-pbc[bot]", type: "Bot" }, body: "💎 $200 bounty" }] },
+      21: { issue: { state: "open", assignees: [] }, comments: [{ user: { login: "algora-pbc[bot]", type: "Bot" }, body: "💎 $200 bounty" }, { body: "/claim #21" }] },
+    },
+  });
+  const r = await run({ cfg, gh, log: () => {} });
+  assert.equal(r.created, 0);
+  assert.equal(gh.created.length, 0);
+});
+
+test("skipped bounties stay out of the first-run digest too", async () => {
+  const gh = fakeGh({
+    search: { typescript: [searchItem(30), searchItem(31)] },
+    targets: {
+      30: { issue: { state: "open", assignees: [] }, comments: [{ user: { login: "algora-pbc[bot]" }, body: "💎 $200 bounty" }, { body: "/claim #30" }] },
+      31: { issue: { state: "open", assignees: [] }, comments: [{ user: { login: "algora-pbc[bot]", type: "Bot" }, body: "💎 $400 bounty" }] },
+    },
+  });
+  const r = await run({ cfg, gh, log: () => {} });
+  assert.equal(r.created, 1);
+  assert.match(gh.created[0].title, /1 open bounties right now/);
+  assert.match(gh.created[0].body, /algora:gh-9030/); // recorded so it isn't re-checked
+  assert.doesNotMatch(gh.created[0].body, /Issue 30/); // the claimed one is not listed
+  assert.match(gh.created[0].body, /Issue 31/); // the fresh one is
+});
+
 test("self-declared bounties without Algora funding are never announced, but are recorded", async () => {
   const gh = fakeGh({
     search: { typescript: [searchItem(10, { title: "[$900] Fix bridge" }), searchItem(11)] },
@@ -188,4 +220,67 @@ test("dry run posts nothing", async () => {
   const r = await run({ cfg: { ...cfg, dryRun: true }, gh, log: () => {} });
   assert.equal(gh.created.length, 0);
   assert.equal(r.wouldCreate, 1);
+});
+
+// Fake GitHub HTTP: respond(url) → { body, status }. Records every request.
+function fakeHttp(respond) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: new URL(url), init });
+    const r = respond(calls.at(-1).url);
+    return new Response(r.body == null ? "" : JSON.stringify(r.body), { status: r.status ?? 200 });
+  };
+  return { calls, fetchImpl };
+}
+
+test("GitHub client: a 404 reads as missing, any other failure throws with method, path and status", async () => {
+  const missing = githubClient("t", async () => new Response("", { status: 404 }));
+  assert.equal(await missing.targetIssue("acme", "app", 1), null);
+  assert.deepEqual(await missing.targetComments("acme", "app", 1), []);
+
+  const failing = githubClient("t", async () => new Response("rate limited", { status: 403 }));
+  await assert.rejects(failing.targetIssue("acme", "app", 1), /GitHub GET \/repos\/acme\/app\/issues\/1 → 403 rate limited/);
+});
+
+test("search reads every page, so more than 100 open bounties are never hidden", async () => {
+  const { calls, fetchImpl } = fakeHttp(({ searchParams }) => {
+    const page = Number(searchParams.get("page"));
+    return { body: { items: Array.from({ length: page <= 2 ? 100 : 0 }, (_, i) => searchItem(page * 1000 + i)) } };
+  });
+  const items = await githubClient("t", fetchImpl).searchBounties("typescript");
+  assert.equal(items.length, 200);
+  assert.deepEqual(calls.map((c) => c.url.searchParams.get("page")), ["1", "2", "3"]);
+  assert.match(calls[0].url.searchParams.get("q"), /^label:"💎 Bounty" is:open is:issue language:typescript$/);
+  assert.equal(calls[0].init.headers.Authorization, "Bearer t");
+});
+
+test("comments are paginated, so a busy bounty keeps its Algora reward and its full competition count", async () => {
+  const attempts = Array.from({ length: 100 }, (_, i) => ({ user: { login: `dev${i}` }, body: `/attempt #${i}` }));
+  const bot = { user: { login: "algora-pbc[bot]", type: "Bot" }, body: "## 💎 $300 bounty\n### Steps to solve:" };
+  const { calls, fetchImpl } = fakeHttp(({ searchParams }) => ({ body: Number(searchParams.get("page")) === 1 ? attempts : [bot] }));
+  const comments = await githubClient("t", fetchImpl).targetComments("acme", "app", 4);
+  assert.equal(comments.length, 101);
+  assert.equal(calls.length, 2);
+  const comp = competition(comments);
+  assert.equal(rewardFromComments(comments), 300);
+  assert.deepEqual(comp, { attempts: 100, claims: 0, total: 100 });
+  assert.equal(verdict(comp, { funded: true }).light, "🔴");
+});
+
+test("a settings typo falls back to the default instead of turning the filter off", () => {
+  const bad = config({ GITHUB_REPOSITORY: "o/r", GITHUB_TOKEN: "t", MIN_USD: "fifty", MAX_PER_REPO: "lots", MAX_AGE_DAYS: "soon" });
+  assert.deepEqual([bad.minUsd, bad.maxPerRepo, bad.maxAgeDays], [50, 15, 0]);
+  const good = config({ MIN_USD: "100", MAX_PER_REPO: "3", MAX_AGE_DAYS: "7" });
+  assert.deepEqual([good.minUsd, good.maxPerRepo, good.maxAgeDays], [100, 3, 7]);
+  assert.deepEqual(filterBounties([bounty("small", { reward_formatted: "$20" })], { ...bad, tech: ["typescript"], now: NOW }), []);
+});
+
+test("running the file directly fails loudly without configuration, on every platform", () => {
+  const r = spawnSync(process.execPath, ["src/run.mjs"], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_REPOSITORY: "", GITHUB_TOKEN: "" },
+  });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stdout, /::error::GITHUB_REPOSITORY and GITHUB_TOKEN must be set/);
 });

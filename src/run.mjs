@@ -1,5 +1,6 @@
 // Finds new Algora bounties through GitHub search (Algora labels every bounty issue "💎 Bounty")
 // and opens one issue per new bounty in this repo. GitHub then notifies you by email and the mobile app.
+import { pathToFileURL } from "node:url";
 import {
   dropFarms, filterBounties, seenIdsFrom, competition, verdict, rewardUsd,
   rewardFromComments, fromSearchItem, issueTitle, issueBody, digestBody,
@@ -8,16 +9,19 @@ import {
 const LABEL = "bounty";
 const BOUNTY_LABEL = "💎 Bounty";
 
+// A typo in a settings variable ("fifty") must not turn the filter off: Number("fifty") is NaN and NaN comparisons are always false.
+const num = (value, fallback) => (value && Number.isFinite(Number(value)) ? Number(value) : fallback);
+
 export function config(env = process.env) {
   const repo = env.GITHUB_REPOSITORY ?? "";
   return {
     repo,
     token: env.GITHUB_TOKEN ?? "",
     tech: (env.TECH || "typescript,javascript").split(",").map((s) => s.trim()).filter(Boolean),
-    minUsd: Number(env.MIN_USD || 50),
-    maxPerRepo: Number(env.MAX_PER_REPO || 15),
+    minUsd: num(env.MIN_USD, 50),
+    maxPerRepo: num(env.MAX_PER_REPO, 15),
     blockRepos: (env.BLOCK_REPOS || "UnsafeLabs/Bounty-Hunters,SecureBananaLabs/bug-bounty").split(",").map((s) => s.trim()).filter(Boolean),
-    maxAgeDays: Number(env.MAX_AGE_DAYS || 0),
+    maxAgeDays: num(env.MAX_AGE_DAYS, 0),
     mention: env.MENTION || repo.split("/")[0] || "",
     dryRun: env.DRY_RUN === "1",
   };
@@ -40,11 +44,17 @@ export function githubClient(token, fetchImpl = fetch) {
     return res.status === 204 ? null : res.json();
   };
   return {
+    // GitHub search serves 100 results per page and 1,000 in total. Reading one page would hide most open bounties.
     async searchBounties(lang) {
       const q = `label:"${BOUNTY_LABEL}" is:open is:issue language:${lang}`;
-      const params = new URLSearchParams({ q, sort: "created", order: "desc", per_page: "100" });
-      const r = await call("GET", `/search/issues?${params}`);
-      return r?.items ?? [];
+      const out = [];
+      for (let page = 1; page <= 10; page++) {
+        const params = new URLSearchParams({ q, sort: "created", order: "desc", per_page: "100", page: String(page) });
+        const items = (await call("GET", `/search/issues?${params}`))?.items ?? [];
+        out.push(...items);
+        if (items.length < 100) break;
+      }
+      return out;
     },
     async ourIssues(repo) {
       const out = [];
@@ -63,8 +73,15 @@ export function githubClient(token, fetchImpl = fetch) {
     async targetIssue(owner, name, number) {
       return call("GET", `/repos/${owner}/${name}/issues/${number}`);
     },
+    // A busy bounty can have more than 100 comments; the Algora reward and the /attempt count need every page.
     async targetComments(owner, name, number) {
-      return (await call("GET", `/repos/${owner}/${name}/issues/${number}/comments?per_page=100`)) ?? [];
+      const out = [];
+      for (let page = 1; page <= 10; page++) {
+        const batch = (await call("GET", `/repos/${owner}/${name}/issues/${number}/comments?per_page=100&page=${page}`)) ?? [];
+        out.push(...batch);
+        if (batch.length < 100) break;
+      }
+      return out;
     },
     async createIssue(repo, title, body) {
       return call("POST", `/repos/${repo}/issues`, { title, body, labels: [LABEL] });
@@ -126,7 +143,8 @@ export async function run({ cfg, gh, log = console.log }) {
   for (const b of fresh) assessed.push(await assess(gh, b));
   // The reward is now known for most; drop the ones under the minimum.
   const priced = assessed.filter((r) => { const usd = rewardUsd(r.b); return usd == null || usd >= cfg.minUsd; });
-  const live = priced.filter((r) => r.v.light !== "⚫");
+  // Every "skip" verdict stays out of live: closed, unfunded, claimed, assigned, or too many attempts.
+  const live = priced.filter((r) => r.v.label !== "skip");
   const tally = {};
   for (const r of assessed) tally[r.v.reason.replace(/\d+/g, "N")] = (tally[r.v.reason.replace(/\d+/g, "N")] ?? 0) + 1;
   log(`After reading the issues: ${live.length} worth announcing. Verdicts: ${Object.entries(tally).map(([k, n]) => `${n}× ${k}`).join("; ")}.`);
@@ -156,8 +174,8 @@ export async function run({ cfg, gh, log = console.log }) {
   return { created };
 }
 
-// Entry point when run directly (GitHub Actions).
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Entry point when run directly (GitHub Actions). Compare as file URLs: `file://${argv[1]}` never matches on Windows.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const cfg = config();
   // "::notice::" lines become annotations on the run page, readable without opening logs.
   const log = (msg) => console.log(process.env.GITHUB_ACTIONS ? `::notice::${msg}` : msg);
